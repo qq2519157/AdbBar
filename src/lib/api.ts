@@ -155,6 +155,18 @@ export async function restartAdb(): Promise<string> {
   return invoke<string>('restart_adb');
 }
 
+export function listUsbDevices(): Promise<string[]> {
+  return invoke('list_usb_devices');
+}
+
+export function getTcpipPort(): Promise<number> {
+  return invoke('get_tcpip_port');
+}
+
+export function setTcpipPort(port: number): Promise<void> {
+  return invoke('set_tcpip_port', { port });
+}
+
 export async function enableTcpip(address?: string, port?: number): Promise<string> {
   return invoke<string>('enable_tcpip', { address, port });
 }

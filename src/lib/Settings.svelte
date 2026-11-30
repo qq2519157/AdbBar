@@ -11,6 +11,9 @@
     installScrcpy,
     restartAdb,
     enableTcpip,
+    listUsbDevices,
+    getTcpipPort,
+    setTcpipPort,
     setLocale,
     getDevices,
     exportDevices,
@@ -31,6 +34,10 @@
   let unlisten: (() => void) | null = $state(null);
   let adbBusy = $state(false);
   let tcpipPort = $state(5555);
+  let portLoaded = $state(false);
+  let usbDevices = $state<string[]>([]);
+  let selectedUsb = $state('');
+  let usbLoading = $state(false);
   let tcpipBusy = $state(false);
   let scrcpyBusy = $state(false);
   let bitrateInput = $state('');
@@ -104,6 +111,13 @@
   });
 
   async function loadSettings() {
+    void refreshUsb();
+    try {
+      tcpipPort = await getTcpipPort();
+      portLoaded = true;
+    } catch (e) {
+      store.showStatus(getErrorMessage(e, t('settings.portFailed')));
+    }
     try {
       store.adbPath = await getAdbPath();
       adbPathInput = store.adbPath;
@@ -235,10 +249,44 @@
     }
   }
 
+  async function refreshUsb() {
+    usbLoading = true;
+    try {
+      usbDevices = await listUsbDevices();
+      if (!usbDevices.includes(selectedUsb)) selectedUsb = '';
+    } catch (e) {
+      usbDevices = [];
+      selectedUsb = '';
+      store.showStatus(getErrorMessage(e, t('settings.usbRefresh')));
+    } finally {
+      usbLoading = false;
+    }
+  }
+
+  function validPort() {
+    if (Number.isInteger(tcpipPort) && tcpipPort >= 1024 && tcpipPort <= 65535) return true;
+    store.showStatus(t('settings.portRange'));
+    return false;
+  }
+
+  async function savePort() {
+    if (!validPort()) return;
+    try {
+      await setTcpipPort(tcpipPort);
+    } catch (e) {
+      store.showStatus(getErrorMessage(e, t('settings.portFailed')));
+    }
+  }
+
   async function handleEnableTcpip() {
+    if (!validPort()) return;
+    if (usbDevices.length > 1 && !selectedUsb) {
+      store.showStatus(t('settings.usbChoose'));
+      return;
+    }
     tcpipBusy = true;
     try {
-      const msg = await enableTcpip(undefined, tcpipPort);
+      const msg = await enableTcpip(selectedUsb || undefined, tcpipPort);
       store.showStatus(msg || t('settings.tcpipEnabled', { port: tcpipPort }));
     } catch (e) {
       store.showStatus(getErrorMessage(e, t('settings.tcpipFailed')));
@@ -424,20 +472,31 @@
       </button>
 
       <div class="tcpip-row">
+        <select class="input" aria-label="USB" bind:value={selectedUsb} disabled={usbLoading || tcpipBusy}>
+          <option value="">{usbDevices.length > 1 ? t('settings.usbChoose') : t('settings.usbAuto')}</option>
+          {#each usbDevices as serial}
+            <option value={serial}>{serial}</option>
+          {/each}
+        </select>
+        <button class="glass-btn small" onclick={refreshUsb} disabled={usbLoading || tcpipBusy}>{t('settings.usbRefresh')}</button>
+      </div>
+      <div class="tcpip-row">
         <div class="input-wrap small">
           <input
             class="input small"
             type="number"
             bind:value={tcpipPort}
+            aria-label="TCP/IP port"
+            onchange={savePort}
             min="1024"
             max="65535"
-            disabled={tcpipBusy}
+            disabled={tcpipBusy || !portLoaded}
           />
         </div>
         <button
           class="glass-btn"
           onclick={handleEnableTcpip}
-          disabled={tcpipBusy}
+          disabled={tcpipBusy || usbLoading || !portLoaded}
         >
           <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M5 12.55a11 11 0 0 1 14.08 0" />

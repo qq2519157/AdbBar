@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 #[allow(unused_mut)]
 pub(crate) fn new_command(program: &str) -> std::process::Command {
@@ -27,7 +27,7 @@ pub struct AdbService {
     /// restart then kills mid-command (or the fresh server has not enumerated
     /// the USB device yet), leaving the phone's adbd in USB-only mode and
     /// saved wireless devices impossible to reconnect.
-    server_ops: Mutex<()>,
+    server_ops: RwLock<()>,
 }
 
 impl AdbService {
@@ -36,7 +36,7 @@ impl AdbService {
             .unwrap_or_else(|| Self::detect_adb_path().unwrap_or_else(|| "adb".to_string()));
         Self {
             adb_path: Mutex::new(path),
-            server_ops: Mutex::new(()),
+            server_ops: RwLock::new(()),
         }
     }
 
@@ -189,41 +189,87 @@ impl AdbService {
         .map_err(|e| format!("Task join error: {}", e))?
     }
 
+    /// Let only the ADB server establish device connections. Never substitute
+    /// the desktop app's network identity when the direct connection is denied.
     pub async fn connect(&self, address: &str) -> Result<String, String> {
-        let output = self.run(&["connect", address], 10).await?;
-        // `adb connect` exits with status 0 even when the connection fails,
-        // so the output text is the only reliable success signal.
-        if connect_succeeded(&output) {
-            Ok(output)
-        } else if output.trim().is_empty() {
-            Err(format!("adb connect produced no output for {}", address))
-        } else {
-            Err(with_local_network_hint(output.trim().to_string()))
+        let _guard = self.server_ops.read().await;
+        let mut retried = false;
+        loop {
+            let failure = match self.run(&["connect", address], 10).await {
+                Ok(out) if connect_succeeded(&out) => {
+                    self.run(&["-s", address, "wait-for-device"], 4).await
+                        .map_err(|e| format!("{address}: {e}"))?;
+                    return Ok(out);
+                }
+                Ok(out) if out.is_empty() => format!("adb connect produced no output for {address}"),
+                Ok(out) | Err(out) => out,
+            };
+            let transient = failure.to_ascii_lowercase().contains("connection refused")
+                || failure.trim() == format!("failed to connect to {address}");
+            if retried || !transient {
+                return Err(with_local_network_hint(failure));
+            }
+            retried = true;
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
 
     pub async fn disconnect(&self, address: &str) -> Result<String, String> {
+        let _guard = self.server_ops.read().await;
         self.run(&["disconnect", address], 10).await
+    }
+
+    // Other ADB clients may start a daemon during our kill/start window.
+    // Retry only idempotent setup commands, once the winning daemon can answer.
+    async fn run_during_startup(&self, args: &[&str], timeout: u64) -> Result<String, String> {
+        match self.run(args, timeout).await {
+            Err(e) if e.contains("smartsocket") && e.contains("Address already in use") => {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                self.run(args, timeout).await
+            }
+            result => result,
+        }
     }
 
     /// Restart the adb server (kill + start). Serialized by [`Self::server_ops`]
     /// so tray-menu clicks cannot race a concurrently spawned `tcpip` command;
     /// shared by the settings command and the tray menu entry.
     pub async fn restart_server(&self) -> Result<String, String> {
-        let _guard = self.server_ops.lock().await;
+        let _guard = self.server_ops.write().await;
         self.run(&["kill-server"], 5).await?;
-        self.run(&["start-server"], 10).await?;
+        self.run_during_startup(&["start-server"], 10).await?;
         Ok("ADB server restarted".to_string())
     }
 
     /// Switch a device's adbd into TCP listen mode. Serialized like
     /// [`Self::restart_server`] for the same reason.
     pub async fn enable_tcpip(&self, address: Option<&str>, port: u16) -> Result<String, String> {
-        let _guard = self.server_ops.lock().await;
-        let port_str = port.to_string();
-        match address {
-            Some(addr) => self.run(&["-s", addr, "tcpip", &port_str], 10).await,
-            None => self.run(&["tcpip", &port_str], 10).await,
+        if port < 1024 { return Err("TCP/IP port must be 1024–65535".into()); }
+        let _guard = self.server_ops.write().await;
+        let selector = match address {
+            Some(s) if !s.trim().is_empty() => vec!["-s", s],
+            Some(_) => return Err("Empty USB serial".into()),
+            None => vec!["-d"],
+        };
+        // Wait on the USB transport, not on whichever transport appears first.
+        let mut wait = selector.clone();
+        wait.push("wait-for-usb-device");
+        self.run_during_startup(&wait, 8).await.map_err(|e| format!("USB: connect and authorize one phone, or select a USB device in Settings. {e}"))?;
+        let mut identify = selector;
+        identify.push("get-serialno");
+        let serial = self.run(&identify, 3).await.map_err(|e| format!("Select the USB device in Settings: {e}"))?;
+        if serial.is_empty() || serial == "unknown" { return Err("USB device is not ready".into()); }
+        let port = port.to_string();
+        match self.run(&["-s", &serial, "tcpip", &port], 10).await {
+            Err(e) if e.trim_end().ends_with("error: closed") => {
+                // adbd may restart before the USB command reply is delivered.
+                // Check the postcondition on this same phone; do not resend tcpip.
+                self.run(&["-s", &serial, "wait-for-usb-device"], 6).await.map_err(|_| e.clone())?;
+                let actual = self.run(&["-s", &serial, "shell", "getprop", "service.adb.tcp.port"], 3)
+                    .await.map_err(|_| e.clone())?;
+                if actual.trim() == port { Ok(format!("TCP/IP: {port}")) } else { Err(e) }
+            }
+            result => result,
         }
     }
 
@@ -232,7 +278,7 @@ impl AdbService {
     /// The pairing address/port is the one shown on that screen and is
     /// different from the later connect port.
     pub async fn pair(&self, address: &str, code: &str) -> Result<String, String> {
-        let output = self.run(&["pair", address, code], 20).await?;
+        let output = self.run(&["pair", address, code], 20).await.map_err(with_local_network_hint)?;
         if pair_succeeded(&output) {
             Ok(output)
         } else if output.trim().is_empty() {
@@ -243,6 +289,7 @@ impl AdbService {
     }
 
     pub async fn get_devices(&self) -> Result<HashMap<String, String>, String> {
+        let _guard = self.server_ops.read().await;
         let output = self.run(&["devices"], 5).await?;
         Ok(parse_devices_output(&output))
     }
@@ -456,24 +503,23 @@ fn connect_succeeded(output: &str) -> bool {
         if line.starts_with("connected to") || line.starts_with("already connected"))
 }
 
-/// On macOS the most common root cause of "No route to host"-style failures is the
-/// Local Network privacy permission: it is attributed to whatever process spawned
-/// the adb server, so merely restarting the server from inside this app never
-/// changes the verdict. Append one actionable line so users can escape the loop;
-/// other platforms return the error untouched.
-#[cfg(target_os = "macos")]
-fn with_local_network_hint(err: String) -> String {
+/// Whether an adb failure reads like the macOS Local Network policy denying
+/// the connection: the system stops it before it leaves the machine, which adb
+/// can only report as an unreachable host.
+fn is_local_network_block(err: &str) -> bool {
     let lower = err.to_lowercase();
-    if lower.contains("no route to host")
+    lower.contains("no route to host")
         || lower.contains("host is unreachable")
         || lower.contains("network is unreachable")
         || lower.contains("operation not permitted")
-    {
-        format!(
-            "{err}｜提示：可能是 macOS 本地网络权限未放行。到 系统设置 → 隐私与安全性 → \
-             本地网络 中允许 ADB Bar（若 adb server 由终端拉起，终端也需允许）；\
-             仍失败可在终端执行 adb kill-server 后重试"
-        )
+}
+
+// An unreachable address alone is not evidence of a privacy-policy denial.
+#[cfg(target_os = "macos")]
+fn with_local_network_hint(err: String) -> String {
+    if is_local_network_block(&err) {
+        let hint = if crate::locale::current_locale() == "zh" { "请确认设备 IP、端口、网络路由和本地网络权限。" } else { "Check the device IP, port, network route and Local Network permission." };
+        format!("{err} — {hint}")
     } else {
         err
     }
@@ -639,17 +685,43 @@ fn chrono_date_string() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{connect_succeeded, parse_devices_output, with_local_network_hint};
+    use super::{connect_succeeded, is_local_network_block, parse_devices_output, with_local_network_hint};
 
     #[test]
     #[cfg(target_os = "macos")]
     fn local_network_hint_appended_for_unreachable_errors() {
-        let err =
-            String::from("failed to connect to '192.168.16.40:5555': No route to host");
+        let err = String::from("failed to connect to '192.168.16.40:5555': No route to host");
         let hinted = with_local_network_hint(err.clone());
         assert!(hinted.starts_with(&err));
-        assert!(hinted.contains("本地网络"));
+        // The hint is localized; either spelling proves the line was appended.
+        assert!(hinted.contains("Local Network") || hinted.contains("本地网络"));
     }
+
+    #[test]
+    fn network_hint_recognizes_unreachable_errors_not_refused_or_timeout() {
+        for text in [
+            "failed to connect to '192.168.16.40:5555': No route to host",
+            "failed to connect to '192.168.16.40:5555': Host is unreachable",
+            "No route to host (os error 65)",
+            "Operation not permitted",
+        ] {
+            assert!(
+                is_local_network_block(text),
+                "should count as a block: {text}"
+            );
+        }
+        for text in [
+            "failed to connect to '192.168.16.40:5555': Connection refused",
+            "failed to connect to 127.0.0.1:49152",
+            "cannot connect to 192.168.16.40:5555: Operation timed out",
+        ] {
+            assert!(
+                !is_local_network_block(text),
+                "should not count as a block: {text}"
+            );
+        }
+    }
+
 
     #[test]
     #[cfg(target_os = "macos")]
@@ -908,3 +980,7 @@ mod device_e2e_tests {
         svc.disconnect(&address).await.expect("disconnect should succeed");
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "adb_recovery_tests.rs"]
+mod recovery_tests;

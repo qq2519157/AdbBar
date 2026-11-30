@@ -222,6 +222,7 @@ async fn refresh_all(
     state: tauri::State<'_, AppState>,
     reconnect: Option<bool>,
 ) -> Result<Vec<AdbDevice>, String> {
+    let mut failures = Vec::new();
     if reconnect.unwrap_or(false) {
         let addresses = {
             let guard = state.store.store.lock().await;
@@ -233,14 +234,24 @@ async fn refresh_all(
         for addr in addresses {
             let adb = state.adb.clone();
             joins.spawn(async move {
-                let _ = adb.connect(&addr).await;
+                adb.connect(&addr).await.map_err(|e| format!("{addr}: {e}"))
             });
         }
-        while joins.join_next().await.is_some() {}
+        while let Some(result) = joins.join_next().await {
+            match result {
+                Ok(Ok(_)) => (),
+                Ok(Err(e)) => failures.push(e),
+                Err(e) => failures.push(e.to_string()),
+            }
+        }
     }
     let result = adb::AdbService::refresh_statuses(state.adb.clone(), state.store.clone()).await;
     update_tray_menu(&app, &state).await;
-    result
+    let devices = result?;
+    if failures.is_empty() { return Ok(devices); }
+    let _ = app.emit("devices-updated", &devices);
+    failures.sort();
+    Err(failures.join("\n"))
 }
 
 #[tauri::command]
@@ -476,7 +487,10 @@ async fn get_device_props(
     state: tauri::State<'_, AppState>,
     address: String,
 ) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let output = state.adb.run(&["-s", &address, "shell", "getprop"], 10).await?;
+    let output = state
+        .adb
+        .run(&["-s", &address, "shell", "getprop"], 10)
+        .await?;
     Ok(adb::parse_getprop_output(&output))
 }
 
@@ -587,6 +601,36 @@ pub async fn restart_adb_task(
     result
 }
 
+fn usb_serials(output: &str) -> Vec<String> {
+    output.lines().filter_map(|line| {
+        let mut fields = line.split_whitespace();
+        let serial = fields.next()?;
+        (fields.next() == Some("device") && fields.any(|f| f.starts_with("usb:")))
+            .then(|| serial.to_owned())
+    }).collect()
+}
+
+#[test]
+fn usb_list_only_includes_ready_usb_transports() {
+    let listing = "List of devices attached\nA device usb:1 model:Phone\nB device usb:2\nC unauthorized usb:3\nD offline usb:4\n192.0.2.1:5555 device model:Phone\nemulator-5554 device";
+    assert_eq!(usb_serials(listing), ["A", "B"]);
+}
+
+#[tauri::command]
+async fn list_usb_devices(state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
+    Ok(usb_serials(&state.adb.run(&["devices", "-l"], 5).await?))
+}
+
+#[tauri::command]
+async fn get_tcpip_port(state: tauri::State<'_, AppState>) -> Result<u16, String> {
+    Ok(state.store.store.lock().await.tcpip_port())
+}
+
+#[tauri::command]
+async fn set_tcpip_port(state: tauri::State<'_, AppState>, port: u16) -> Result<(), String> {
+    state.store.set_tcpip_port(port).await
+}
+
 /// Switch a device's adbd into TCP listen mode, then notify the frontend
 /// (`tcpip-enabled` triggers a device refresh). Shared by the settings
 /// command and the tray menu entry.
@@ -618,7 +662,11 @@ async fn enable_tcpip(
     address: Option<String>,
     port: Option<u16>,
 ) -> Result<String, String> {
-    enable_tcpip_task(&app, state.adb.clone(), address, port.unwrap_or(5555)).await
+    let port = match port {
+        Some(port) => { state.store.set_tcpip_port(port).await?; port }
+        None => state.store.store.lock().await.tcpip_port(),
+    };
+    enable_tcpip_task(&app, state.adb.clone(), address, port).await
 }
 
 #[tauri::command]
@@ -744,6 +792,9 @@ where
             install_scrcpy,
             restart_adb,
             enable_tcpip,
+            get_tcpip_port,
+            set_tcpip_port,
+            list_usb_devices,
             hide_window,
             quit_app,
             get_locale,

@@ -107,17 +107,15 @@ fn tray_setup(app: &tauri::App) {
                     let adb = app.state::<AppState>().adb.clone();
                     let ah = app.clone();
                     tauri::async_runtime::spawn(async move {
-                        // Shared with the settings command (default port 5555):
-                        // serialized against a concurrent restart, and emits
-                        // `tcpip-enabled` so the UI refreshes on success.
-                        match adbbar_tauri::enable_tcpip_task(&ah, adb, None, 5555).await {
+                        let port = ah.state::<AppState>().store.store.lock().await.tcpip_port();
+                        match adbbar_tauri::enable_tcpip_task(&ah, adb, None, port).await {
                             Ok(_) => {
-                                notify("ADB Bar", &adbbar_tauri::locale::notify_text("tcpip_success"));
+                                notify("ADB Bar", &format!("{} ({port})", adbbar_tauri::locale::notify_text("tcpip_success")));
                             }
                             Err(e) => {
                                 notify(
                                     "ADB Bar",
-                                    &format!("{}: {e}", adbbar_tauri::locale::notify_text("tcpip_failed")),
+                                    &format!("{}: {e}", adbbar_tauri::locale::notify_text("tcpip_failed_tray")),
                                 );
                                 eprintln!("enable_tcpip error: {e}");
                             }
@@ -158,7 +156,7 @@ fn tray_setup(app: &tauri::App) {
                                 notify("ADB Bar", &adbbar_tauri::locale::notify_text("connect_success"));
                             }
                             Err(e) => {
-                                notify("ADB Bar", &adbbar_tauri::locale::notify_text("connect_failed"));
+                                notify("ADB Bar", &format!("{} ({addr}): {e}", adbbar_tauri::locale::notify_text("connect_failed")));
                                 eprintln!("connect error: {e}");
                             }
                         }

@@ -44,6 +44,29 @@ pub struct Store {
     pub scrcpy_stay_awake: bool,
     #[serde(default)]
     pub scan_port: Option<u16>,
+    #[serde(default)]
+    tcpip_port: Option<u16>,
+}
+
+impl Store {
+    pub fn tcpip_port(&self) -> u16 {
+        self.tcpip_port.filter(|p| *p >= 1024).unwrap_or(5555)
+    }
+}
+
+impl StoreManager {
+    pub async fn set_tcpip_port(&self, port: u16) -> Result<(), String> {
+        if port < 1024 {
+            return Err("TCP/IP port must be 1024–65535".into());
+        }
+        let mut guard = self.store.lock().await;
+        let previous = guard.tcpip_port.replace(port);
+        if let Err(e) = self.write_store(&guard).await {
+            guard.tcpip_port = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
 }
 
 pub struct StoreManager {
@@ -93,7 +116,11 @@ impl StoreManager {
 
     pub async fn save(&self) -> Result<(), String> {
         let guard = self.store.lock().await;
-        let content = serde_json::to_string_pretty(&*guard)
+        self.write_store(&guard).await
+    }
+
+    async fn write_store(&self, store: &Store) -> Result<(), String> {
+        let content = serde_json::to_string_pretty(store)
             .map_err(|e| format!("Failed to serialize store: {}", e))?;
         fs::write(&self.path, content)
             .await
@@ -268,6 +295,11 @@ mod tests {
         assert!(!store.devices[0].pinned);
         assert_eq!(store.devices[0].status, "disconnected");
         assert!(store.scan_port.is_none());
+        assert_eq!(store.tcpip_port(), 5555);
+        let manager = StoreManager { store: Mutex::new(store), path: path.clone() };
+        manager.set_tcpip_port(65535).await.unwrap();
+        assert!(manager.set_tcpip_port(1023).await.is_err());
+        assert_eq!(StoreManager::load_from(&path).await.unwrap().tcpip_port(), 65535);
         let _ = std::fs::remove_file(&path);
     }
 }
