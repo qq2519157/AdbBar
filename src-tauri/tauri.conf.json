@@ -1,6 +1,6 @@
 {
   "productName": "ADB Bar",
-  "version": "1.0.12",
+  "version": "1.0.13",
   "identifier": "com.adbbar.app",
   "build": {
     "beforeDevCommand": "npm run dev",

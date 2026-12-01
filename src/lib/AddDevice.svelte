@@ -1,13 +1,8 @@
 <script lang="ts">
   import { store } from './stores.svelte';
-  import {
-    addDevice,
-    getDevices,
-    pairDevice,
-    getMdnsServices,
-    connectDevice,
-    refreshAll,
-  } from './api';
+  import { pairDevice, getMdnsServices } from './api';
+  import { splitAddress } from './firstConnection';
+  import { addAndConnect } from './addAndConnect';
   import { getErrorMessage } from './errors';
   import { t } from './i18n';
   import type { MdnsService } from './types';
@@ -51,7 +46,7 @@
   }
 
   async function handleAdd() {
-    if (saving) {
+    if (busy) {
       return;
     }
     error = '';
@@ -73,12 +68,7 @@
 
     saving = true;
     try {
-      await addDevice(name.trim(), ip.trim(), portNum);
-      store.devices = await getDevices();
-      store.showStatus(t('addDevice.deviceAdded'));
-      store.navigate('main');
-    } catch (e) {
-      error = getErrorMessage(e, t('addDevice.addFailed'));
+      await finishAdd(name.trim(), ip.trim(), portNum);
     } finally {
       saving = false;
     }
@@ -90,7 +80,7 @@
   }
 
   async function handlePair() {
-    if (pairing) {
+    if (busy) {
       return;
     }
     const addr = pairAddress.trim();
@@ -133,6 +123,7 @@
   let discovered = $state<MdnsService[] | null>(null);
   let discoveredLoading = $state(false);
   let connectingAddress = $state('');
+  const busy = $derived(saving || pairing || connectingAddress !== '');
   let codeInputEl: HTMLInputElement | undefined = $state();
 
   const pairableText = $derived(
@@ -158,54 +149,31 @@
   }
 
   async function connectDiscovered(svc: MdnsService) {
-    if (connectingAddress) {
+    if (busy) {
       return;
     }
     connectingAddress = svc.address;
     error = '';
     try {
-      const idx = svc.address.lastIndexOf(':');
-      const host = idx === -1 ? svc.address : svc.address.slice(0, idx);
-      const portNum =
-        idx === -1 ? 5555 : Number.parseInt(svc.address.slice(idx + 1), 10) || 5555;
-      try {
-        await addDevice(`Device (${host})`, host, portNum);
-      } catch {
-        // Already saved — fall through and just connect.
-      }
-      await connectDevice(svc.address);
-      store.devices = await refreshAll();
-      store.showStatus(t('addDevice.connectedDirect'));
-      store.navigate('main');
-    } catch (e) {
-      // Most likely never paired with this Mac: guide to the pairing flow.
-      error = t('addDevice.connectNeedsPair');
-      const detail = getErrorMessage(e, '');
-      if (detail) {
-        error += `\n${detail}`;
-      }
-      await loadDiscovered();
+      await addFromConnectAddress(svc.address);
     } finally {
       connectingAddress = '';
     }
   }
 
-  async function addFromConnectAddress(connectAddress: string) {    const idx = connectAddress.lastIndexOf(':');
-    const host = idx === -1 ? connectAddress : connectAddress.slice(0, idx);
-    const portNum = idx === -1 ? 5555 : Number.parseInt(connectAddress.slice(idx + 1), 10) || 5555;
-    try {
-      await addDevice(`Device (${host})`, host, portNum);
-      store.devices = await getDevices();
-      store.showStatus(t('addDevice.pairedAdded'));
-      store.navigate('main');
-    } catch {
-      // Already saved — prefill the manual form instead.
-      name = '';
-      ip = host;
-      port = String(portNum);
-      switchMode('manual');
-      store.showStatus(t('addDevice.paired'));
+  async function addFromConnectAddress(address: string) {
+    const { ip, port } = splitAddress(address);
+    await finishAdd(`Device (${ip})`, ip, port);
+  }
+
+  async function finishAdd(name: string, ip: string, port: number) {
+    const result = await addAndConnect(name, ip, port);
+    if (result.kind === 'saveFailed') {
+      error = result.message;
+      return;
     }
+    store.showStatus(result.message);
+    store.navigate('main');
   }
 
   function handlePairSubmit(e: Event) {
@@ -277,7 +245,7 @@
                   type="button"
                   class="pair-action connect"
                   onclick={() => connectDiscovered(svc)}
-                  disabled={connectingAddress !== ''}
+                  disabled={busy}
                 >
                   {connectingAddress === svc.address ? t('deviceRow.connecting') : t('addDevice.connectAction')}
                 </button>
@@ -324,7 +292,7 @@
 
       <div class="actions">
         <button type="button" class="glass-btn secondary" onclick={handleCancel}>{t('addDevice.cancel')}</button>
-        <button type="submit" class="glass-btn primary" disabled={pairing}>
+        <button type="submit" class="glass-btn primary" disabled={busy}>
           {pairing ? t('addDevice.pairing') : t('addDevice.pairBtn')}
         </button>
       </div>
@@ -371,7 +339,7 @@
 
       <div class="actions">
         <button type="button" class="glass-btn secondary" onclick={handleCancel}>{t('addDevice.cancel')}</button>
-        <button type="submit" class="glass-btn primary" disabled={saving}>
+        <button type="submit" class="glass-btn primary" disabled={busy}>
           {saving ? t('addDevice.adding') : t('addDevice.addBtn')}
         </button>
       </div>

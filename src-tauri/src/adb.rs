@@ -18,6 +18,26 @@ pub(crate) fn new_command(program: &str) -> std::process::Command {
     cmd
 }
 
+#[derive(Default)]
+struct RetryState {
+    paused: bool,
+    failures: u32,
+    next: Option<std::time::Instant>,
+}
+
+impl RetryState {
+    fn record(&mut self, ok: bool) {
+        if ok {
+            self.failures = 0;
+            self.next = None;
+        } else {
+            let delay = (15u64 << self.failures.min(3)).min(120);
+            self.failures = self.failures.saturating_add(1);
+            self.next = Some(std::time::Instant::now() + Duration::from_secs(delay));
+        }
+    }
+}
+
 pub struct AdbService {
     adb_path: Mutex<String>,
     /// Serializes server-control operations (kill/start-server, tcpip). Tray
@@ -28,6 +48,7 @@ pub struct AdbService {
     /// the USB device yet), leaving the phone's adbd in USB-only mode and
     /// saved wireless devices impossible to reconnect.
     server_ops: RwLock<()>,
+    targets: Mutex<HashMap<String, Arc<Mutex<RetryState>>>>,
 }
 
 impl AdbService {
@@ -37,6 +58,7 @@ impl AdbService {
         Self {
             adb_path: Mutex::new(path),
             server_ops: RwLock::new(()),
+            targets: Mutex::new(HashMap::new()),
         }
     }
 
@@ -192,6 +214,43 @@ impl AdbService {
     /// Let only the ADB server establish device connections. Never substitute
     /// the desktop app's network identity when the direct connection is denied.
     pub async fn connect(&self, address: &str) -> Result<String, String> {
+        let target = self.target(address).await;
+        let mut state = target.lock().await;
+        state.paused = false;
+        let result = self.connect_direct(address).await;
+        state.record(result.is_ok());
+        result
+    }
+
+    async fn target(&self, address: &str) -> Arc<Mutex<RetryState>> {
+        self.targets.lock().await.entry(address.to_owned()).or_default().clone()
+    }
+
+    pub(crate) async fn remember_saved(&self, address: &str) {
+        self.target(address).await;
+    }
+
+    pub(crate) async fn forget(&self, address: &str) {
+        if let Some(target) = self.targets.lock().await.remove(address) {
+            target.lock().await.paused = true;
+        }
+    }
+
+    // Only tracked, saved addresses are eligible. A busy target has a user
+    // operation in progress; skip this tick rather than queue a stale retry.
+    pub(crate) async fn recover(&self, address: &str, live: Option<&str>) -> bool {
+        let target = self.targets.lock().await.get(address).cloned();
+        let Some(target) = target else { return false };
+        let Ok(mut state) = target.try_lock() else { return false };
+        if state.paused { return false; }
+        if live == Some("connected") { state.record(true); return false; }
+        if !matches!(live, None | Some("offline")) || state.next.is_some_and(|t| t > std::time::Instant::now()) { return false; }
+        let ok = self.connect_direct(address).await.is_ok();
+        state.record(ok);
+        true
+    }
+
+    async fn connect_direct(&self, address: &str) -> Result<String, String> {
         let _guard = self.server_ops.read().await;
         let mut retried = false;
         loop {
@@ -215,6 +274,9 @@ impl AdbService {
     }
 
     pub async fn disconnect(&self, address: &str) -> Result<String, String> {
+        let target = self.target(address).await;
+        let mut state = target.lock().await;
+        state.paused = true;
         let _guard = self.server_ops.read().await;
         self.run(&["disconnect", address], 10).await
     }

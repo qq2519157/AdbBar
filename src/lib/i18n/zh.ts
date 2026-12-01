@@ -143,6 +143,8 @@ export default {
     '未发现设备。手机打开 开发者选项 → 无线调试（主界面即可）后点右上角刷新；新手机首次使用需配对时，再打开「使用配对码配对设备」。',
   'addDevice.connectAction': '连接',
   'addDevice.connectedDirect': '设备已连接',
+  'addDevice.saveFailed': '保存设备失败',
+  'addDevice.savedConnectFailed': '设备已保存，但连接失败，可在设备列表重试',
   'addDevice.connectNeedsPair':
     '连接失败——这台手机可能还没和此电脑配对过。请在手机上打开「使用配对码配对设备」，等它出现在上面列表后点「配对」。',
 

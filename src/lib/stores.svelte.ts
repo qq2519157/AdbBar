@@ -38,8 +38,6 @@ class AppStore {
   scrcpyInstallLog = $state('');
   isInstallingScrcpy = $state(false);
   locale = $state<Locale>(detectLocale());
-  // Plain flag (not UI state): ensures startup auto-reconnect runs once per app run.
-  hasInitialReconnected = false;
 
   showStatus(msg: string, duration = 3000) {
     this.statusMessage = msg;

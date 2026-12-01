@@ -9,7 +9,6 @@
   import type { AdbDevice } from './types';
 
   let loading = $state(false);
-  let autoRefreshTimer: ReturnType<typeof setInterval> | null = null;
 
   const devices = $derived(
     [...store.devices].sort((a, b) => Number(b.pinned) - Number(a.pinned))
@@ -50,13 +49,6 @@
     }
   }
 
-  async function reconnectAll() {
-    try {
-      store.devices = await refreshAll(true);
-    } catch {
-      // Background reconnects stay quiet too.
-    }
-  }
 
   async function handleClearAll() {
     const confirmed = await ask(t('deviceList.clearConfirm'), {
@@ -90,13 +82,6 @@
 
   $effect(() => {
     loadDevices();
-    // Reconnect saved devices once per app run (flag lives in the store so
-    // navigating away and back does not re-trigger it).
-    if (!store.hasInitialReconnected) {
-      store.hasInitialReconnected = true;
-      reconnectAll();
-    }
-    autoRefreshTimer = setInterval(silentRefresh, 15000);
 
     const unlistenShown = listen<void>('window-shown', () => {
       silentRefresh();
@@ -117,10 +102,6 @@
     });
 
     return () => {
-      if (autoRefreshTimer) {
-        clearInterval(autoRefreshTimer);
-        autoRefreshTimer = null;
-      }
       unlistenShown.then(fn => fn());
       unlistenUpdated.then(fn => fn());
       unlistenRestarted.then(fn => fn());

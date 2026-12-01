@@ -133,3 +133,41 @@ async fn recover_usb_phone_over_wifi() {
     let serial = svc.run(&["-s", &target, "shell", "getprop", "ro.serialno"], 5).await.unwrap();
     assert_eq!(serial, usb, "wireless transport must reach the original USB phone");
 }
+
+#[tokio::test]
+async fn first_connect_loss_recovery_and_user_disconnect() {
+    let f = Fake::new(r#"case "$1" in
+        devices) echo 'List of devices attached'; if test -f online; then printf 'phone:5555\tdevice\n'; fi;;
+        connect) touch online; echo "connected to $2";;
+        -s) test "$3" = wait-for-device && test -f online;;
+        disconnect) rm -f online;; *) exit 8;; esac"#);
+    let svc = f.service();
+    let addr = "phone:5555";
+    assert!(svc.get_devices().await.unwrap().is_empty());
+    svc.connect(addr).await.unwrap();
+    let online = svc.get_devices().await.unwrap();
+    assert_eq!(online[addr], "connected");
+    assert!(!svc.recover(addr, Some(&online[addr])).await);
+    fs::remove_file(f.0.join("online")).unwrap(); // transport lost independently of the app
+    let lost = svc.get_devices().await.unwrap();
+    assert!(svc.recover(addr, lost.get(addr).map(String::as_str)).await);
+    assert_eq!(svc.get_devices().await.unwrap()[addr], "connected");
+    svc.disconnect(addr).await.unwrap();
+    assert!(!svc.recover(addr, None).await);
+    assert!(svc.get_devices().await.unwrap().is_empty());
+    assert_eq!(f.calls().lines().filter(|l| *l == "connect phone:5555").count(), 2);
+}
+
+#[tokio::test]
+async fn failed_recovery_backs_off_but_manual_connect_can_retry() {
+    let f = Fake::new("echo 'No route to host' >&2; exit 1");
+    let svc = f.service();
+    svc.remember_saved("phone:5555").await;
+    assert!(!svc.recover("phone:5555", Some("unauthorized")).await);
+    assert!(svc.recover("phone:5555", Some("offline")).await);
+    assert!(!svc.recover("phone:5555", None).await);
+    assert!(svc.connect("phone:5555").await.is_err());
+    svc.forget("phone:5555").await;
+    assert!(!svc.recover("phone:5555", None).await);
+    assert_eq!(f.calls().lines().count(), 2);
+}

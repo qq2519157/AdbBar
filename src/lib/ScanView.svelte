@@ -2,12 +2,13 @@
   import { store } from './stores.svelte';
   import {
     scanNetwork,
-    addDevice,
     getDevices,
     getMdnsServices,
     getScanPort,
     setScanPort,
   } from './api';
+  import { addAndConnect } from './addAndConnect';
+  import { splitAddress } from './firstConnection';
   import { listen } from './api';
   import { getErrorMessage } from './errors';
   import { t } from './i18n';
@@ -16,6 +17,8 @@
   let unlisten: (() => void) | null = $state(null);
   let portInput = $state(String(store.scanSession.port));
   let localError = $state<string | null>(null);
+  let adding = $state(false);
+  let addMessage = $state('');
   let startedOnMount = $state(false);
   let mdns = $state<MdnsService[] | null>(null);
   let mdnsLoading = $state(false);
@@ -107,12 +110,14 @@
   }
 
   async function handleAdd(result: ScanResult) {
+    if (adding || isAdded(result)) return;
+    adding = true;
+    addMessage = '';
     try {
-      await addDevice(`Device (${result.ip})`, result.ip, result.port);
-      store.devices = await getDevices();
-      store.showStatus(t('scan.deviceAdded'));
-    } catch (e) {
-      store.showStatus(getErrorMessage(e, t('scan.addFailed')));
+      const outcome = await addAndConnect(`Device (${result.ip})`, result.ip, result.port);
+      addMessage = `${result.ip}:${result.port} — ${outcome.message}`;
+    } finally {
+      adding = false;
     }
   }
 
@@ -128,30 +133,8 @@
     }
   }
 
-  function splitAddress(address: string): { ip: string; port: number } {
-    const idx = address.lastIndexOf(':');
-    if (idx === -1) {
-      return { ip: address, port: 5555 };
-    }
-    const ip = address.slice(0, idx);
-    const port = Number.parseInt(address.slice(idx + 1), 10) || 5555;
-    return { ip, port };
-  }
-
   function mdnsAdded(svc: MdnsService): boolean {
-    const { ip, port } = splitAddress(svc.address);
-    return devices.some((d) => d.ip_address === ip && d.port === port);
-  }
-
-  async function handleMdnsAdd(svc: MdnsService) {
-    const { ip, port } = splitAddress(svc.address);
-    try {
-      await addDevice(`Device (${ip})`, ip, port);
-      store.devices = await getDevices();
-      store.showStatus(t('scan.deviceAdded'));
-    } catch (e) {
-      store.showStatus(getErrorMessage(e, t('scan.addFailed')));
-    }
+    return isAdded(splitAddress(svc.address));
   }
 
   function handleMdnsPair(svc: MdnsService) {
@@ -237,7 +220,7 @@
           {:else if mdnsAdded(svc)}
             <span class="added-badge">{t('scan.added')}</span>
           {:else}
-            <button class="add-btn" onclick={() => handleMdnsAdd(svc)}>{t('scan.add')}</button>
+            <button class="add-btn" disabled={adding} onclick={() => handleAdd(splitAddress(svc.address))}>{t('scan.add')}</button>
           {/if}
         </div>
       {/each}
@@ -289,6 +272,9 @@
   {#if localError || scanSession.error}
     <p class="scan-error">{localError ?? scanSession.error}</p>
   {/if}
+  {#if addMessage}
+    <p class="progress-meta" role="status">{addMessage}</p>
+  {/if}
 
   <div class="results-header">
     <span>{t('scan.results')}</span>
@@ -306,7 +292,7 @@
           {#if isAdded(result)}
             <span class="added-badge">{t('scan.added')}</span>
           {:else}
-            <button class="add-btn" onclick={() => handleAdd(result)}>{t('scan.add')}</button>
+            <button class="add-btn" disabled={adding} onclick={() => handleAdd(result)}>{t('scan.add')}</button>
           {/if}
         </div>
       {/each}

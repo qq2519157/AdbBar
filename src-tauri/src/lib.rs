@@ -302,6 +302,7 @@ async fn remove_device(
     id: String,
 ) -> Result<(), String> {
     state.store.remove(&id).await?;
+    state.adb.forget(&id).await;
     update_tray_menu(&app, &state).await;
     Ok(())
 }
@@ -323,7 +324,9 @@ async fn clear_devices(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
+    let addresses: Vec<_> = state.store.store.lock().await.devices.iter().map(AdbDevice::address).collect();
     state.store.clear().await?;
+    for addr in addresses { state.adb.forget(&addr).await; }
     update_tray_menu(&app, &state).await;
     Ok(())
 }
@@ -359,21 +362,17 @@ async fn import_devices(
         std::fs::read_to_string(&path).map_err(|e| format!("Failed to read file: {}", e))?;
     let imported: store::Store =
         serde_json::from_str(&content).map_err(|e| format!("Failed to parse file: {}", e))?;
-    let mut added = 0usize;
-    {
-        let mut guard = state.store.store.lock().await;
-        for mut device in imported.devices {
-            if guard.devices.iter().any(|d| d.address() == device.address()) {
-                continue;
-            }
-            device.status = "disconnected".to_string();
-            guard.devices.push(device);
-            added += 1;
-        }
-    }
-    state.store.save().await?;
+    let added = import_saved_devices(&state.store, &state.adb, imported.devices).await?;
     update_tray_menu(&app, &state).await;
     Ok(added)
+}
+
+async fn import_saved_devices(store: &StoreManager, adb: &AdbService, devices: Vec<AdbDevice>) -> Result<usize, String> {
+    let added = store.merge_import(devices).await?;
+    for address in &added {
+        adb.remember_saved(address).await;
+    }
+    Ok(added.len())
 }
 
 #[tauri::command]
@@ -754,6 +753,38 @@ where
 
             // Call the caller's setup (tray icon creation, etc.)
             tray_setup(app);
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let state = handle.state::<AppState>();
+                let saved: Vec<_> = state.store.store.lock().await.devices.iter().map(AdbDevice::address).collect();
+                for addr in saved { state.adb.remember_saved(&addr).await; }
+                loop {
+                    let saved = state.store.store.lock().await.devices.clone();
+                    if !saved.is_empty() {
+                        if let Ok(mut live) = state.adb.get_devices().await {
+                            let mut attempts = tokio::task::JoinSet::new();
+                            for d in &saved {
+                                let addr = d.address();
+                                let status = live.get(&addr).cloned();
+                                let adb = state.adb.clone();
+                                attempts.spawn(async move { adb.recover(&addr, status.as_deref()).await });
+                            }
+                            let mut tried = false;
+                            while let Some(done) = attempts.join_next().await { tried |= done.unwrap_or(false); }
+                            if tried {
+                                if let Ok(updated) = state.adb.get_devices().await { live = updated; }
+                            }
+                            if saved.iter().any(|d| live.get(&d.address()).map(String::as_str).unwrap_or("disconnected") != d.status)
+                                && state.store.update_statuses(&live).await.is_ok() {
+                                let devices = state.store.store.lock().await.devices.clone();
+                                rebuild_tray_menu(&handle, devices.clone());
+                                let _ = handle.emit("devices-updated", &devices);
+                            }
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                }
+            });
 
             Ok(())
         })

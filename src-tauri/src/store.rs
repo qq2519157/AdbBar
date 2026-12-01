@@ -127,6 +127,27 @@ impl StoreManager {
             .map_err(|e| format!("Failed to write store: {}", e))
     }
 
+    pub(crate) async fn merge_import(&self, devices: Vec<AdbDevice>) -> Result<Vec<String>, String> {
+        let mut guard = self.store.lock().await;
+        let mut merged = guard.clone();
+        let mut added = Vec::new();
+        for mut device in devices {
+            let address = device.address();
+            if merged.devices.iter().any(|d| d.address() == address) {
+                continue;
+            }
+            device.id = address.clone();
+            device.status = default_status();
+            merged.devices.push(device);
+            added.push(address);
+        }
+        if !added.is_empty() {
+            self.write_store(&merged).await?;
+            *guard = merged;
+        }
+        Ok(added)
+    }
+
     pub async fn add(&self, device: AdbDevice) -> Result<(), String> {
         let mut guard = self.store.lock().await;
         if guard.devices.iter().any(|d| d.address() == device.address()) {
@@ -224,6 +245,50 @@ mod tests {
             status: default_status(),
             pinned: false,
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn imported_device_recovers_without_restart_and_duplicates_stay_paused() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_store_path("import-recover");
+        let dir = path.parent().unwrap();
+        let fake = dir.join("adb");
+        std::fs::write(&fake, r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$1" in
+connect) echo "$2" > online; echo "connected to $2";;
+-s) test "$(cat online)" = "$2" && test "$3" = wait-for-device;;
+devices) if test -f online; then printf '%s\tdevice\n' "$(cat online)"; fi;;
+disconnect) rm -f online;; *) exit 1;; esac
+"#).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let adb = crate::adb::AdbService::new(Some(fake.to_str().unwrap().into()));
+        let manager = StoreManager { store: Mutex::new(Store::default()), path: path.clone() };
+        let d = sample_device();
+        let addr = d.address();
+        assert_eq!(crate::import_saved_devices(&manager, &adb, vec![d.clone(), d.clone()]).await.unwrap(), 1);
+        assert!(adb.recover(&addr, None).await);
+        assert_eq!(adb.get_devices().await.unwrap()[&addr], "connected");
+        adb.disconnect(&addr).await.unwrap();
+        assert_eq!(crate::import_saved_devices(&manager, &adb, vec![d]).await.unwrap(), 0);
+        assert!(!adb.recover(&addr, None).await);
+        assert!(adb.get_devices().await.unwrap().is_empty());
+        assert_eq!(StoreManager::load_from(&path).await.unwrap().devices.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_import_does_not_register_or_modify_devices() {
+        let path = temp_store_path("import-fail");
+        let manager = StoreManager { store: Mutex::new(Store::default()), path: path.join("missing/devices.json") };
+        let adb = crate::adb::AdbService::new(Some("unused".into()));
+        let d = sample_device();
+        let addr = d.address();
+        assert!(crate::import_saved_devices(&manager, &adb, vec![d]).await.is_err());
+        assert!(manager.store.lock().await.devices.is_empty());
+        assert!(!adb.recover(&addr, None).await);
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
     }
 
     #[tokio::test]

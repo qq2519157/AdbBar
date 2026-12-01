@@ -143,6 +143,8 @@ export default {
     'No devices found. Turn on Developer options → Wireless debugging on the phone (main screen is enough) and refresh; open the pairing-code dialog only when a new phone needs pairing.',
   'addDevice.connectAction': 'Connect',
   'addDevice.connectedDirect': 'Device connected',
+  'addDevice.saveFailed': 'Could not save device',
+  'addDevice.savedConnectFailed': 'Device saved, but connection failed. Retry from the device list',
   'addDevice.connectNeedsPair':
     'Connect failed — this phone may not be paired with this Mac yet. Open "Pair device with pairing code" on the phone, then tap Pair once it appears in the list above.',
 
